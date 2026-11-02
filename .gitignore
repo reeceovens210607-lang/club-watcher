@@ -4,6 +4,7 @@ ntfy_token.txt
 state.json
 drops.csv
 watcher.log
+auto_open.json
 __pycache__/
 node_modules/
 .wrangler/

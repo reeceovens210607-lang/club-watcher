@@ -25,9 +25,11 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+import webbrowser
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -58,6 +60,14 @@ MAIN_NIGHTS = [
     ("Timepiece", "Fri", ["SKETCH"], "SKETCH", TIMEPIECE_ORGANISER),
     ("Timepiece", "Sat", ["SATURDAY"], "TP Saturday", TIMEPIECE_ORGANISER),
 ]
+
+
+# The nights whose page opens by itself on the laptop the moment tickets go live
+# Most wanted first: the top night always ends up as the tab in front
+AUTO_OPEN_NIGHTS = ["TP Wednesday", "Cavern Tuesday", "SKETCH", "TP Saturday"]
+AUTO_OPEN_FEEDS = [("Timepiece", TIMEPIECE_ORGANISER), ("Cavern", 525)]  # 525 = 4Play
+AUTO_OPEN_EVERY_SECS = 10
+AUTO_OPEN_BACK_ON_TOP_SECS = 120  # how long a night is kept in front of less wanted drops
 
 
 def is_society(club, ev):
@@ -116,6 +126,7 @@ SOURCES = [
 STATE_FILE = HERE / "state.json"
 DROPS_FILE = HERE / "drops.csv"
 LOG_FILE = HERE / "watcher.log"
+AUTO_OPEN_FILE = HERE / "auto_open.json"
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/128.0 Safari/537.36")
@@ -328,7 +339,8 @@ def already_sent(title, message, same_event=True):
     try:
         history = fetch(f"https://ntfy.sh/{NTFY_TOPIC}/json?poll=1&since=12h",
                         accept="application/json")
-    except Exception:
+    except Exception as ex:
+        log(f"couldn't read ntfy history, so can't rule out a double alert: {ex}")
         return False
     for line in history.splitlines():
         m = json.loads(line)
@@ -602,6 +614,101 @@ def report():
 
 # --------------------------------------------------------------------- main --
 
+_auto_open_failing = set()
+_auto_open_recent = {}  # night -> (page, when it opened)
+
+
+def auto_open_pages(ready):
+    """Opens the pages least wanted first, so the most wanted lands on top, then
+    alerts phones. If a more wanted night opened moments ago, it goes back on top."""
+    rank = AUTO_OPEN_NIGHTS.index
+    ready.sort(key=lambda r: rank(r["label"]))
+    pages = [r["url"] for r in reversed(ready)]
+    now = time.time()
+    better = [night for night, (_, at) in _auto_open_recent.items()
+              if now - at < AUTO_OPEN_BACK_ON_TOP_SECS and rank(night) < rank(ready[0]["label"])]
+    if better:
+        pages.append(_auto_open_recent[min(better, key=rank)][0])
+    for url in pages:
+        webbrowser.open(url)
+        time.sleep(0.5)  # or the browser can open them out of order
+    for r in ready:
+        _auto_open_recent[r["label"]] = (r["url"], now)
+        log(f"auto-opened {r['label']}")
+    # Pages first: each phone alert has to check ntfy's history before sending
+    for r in ready:
+        notify(r["title"], r["message"], r["url"], True, r["code"])
+
+
+def auto_open_event(club, organiser, e, seen, first_run, ready):
+    """One event from a feed: adds it to ready if a chosen night just went on
+    sale. Returns True if anything needs saving."""
+    key = str(e["id"])
+    ev = {"name": e["name"], "day": night_of(e["open_time"]), "organiser": organiser}
+    label = main_night(club, ev)
+    if label not in AUTO_OPEN_NIGHTS or seen.get(key, {}).get("state") == "done":
+        return False
+    _fixr_seen.pop(e["id"], None)  # always get the latest ticket status
+    details = fixr_event_details(e["id"])
+    tickets = details["tickets"].values()
+    code = details["code"]
+    # Rep tickets need a code too, so those alone don't count unless every ticket does
+    live = [t["name"] for t in tickets if t["status"] == "available"
+            and (code or "(code needed)" not in t["name"])]
+    known = key in seen
+    was_waiting = seen.get(key, {}).get("state")
+    state = "waiting" if not tickets or any(t["status"] == "not_yet" for t in tickets) else "done"
+    if live:
+        state = "done"
+        if not first_run:
+            who = f"{label} ({club} {ev['day']})"
+            when = fmt_time(e["open_time"])
+            code_note = f" - code on @{code} Instagram story" if code else ""
+            what = "; ".join(live) if known else f"{len(live)} ticket type(s) on sale NOW"
+            ready.append({"label": label, "url": f"https://fixr.co/event/{e['routing_part']}",
+                          "title": f"{who}: {'tickets live' if known else 'new event'}!",
+                          "message": f"{e['name']} ({when}) - {what}{code_note}", "code": code})
+    if state == was_waiting:
+        return False
+    seen[key] = {"state": state, "open_time": e["open_time"]}
+    return True
+
+
+def auto_open_check(seen, first_run):
+    """Returns (anything to save, whether every feed could be read)."""
+    changed, ok, ready = False, True, []
+    for club, organiser in AUTO_OPEN_FEEDS:
+        try:
+            feed = json.loads(fetch(f"https://api.fixr.co/api/v2/app/organiser/{organiser}/event",
+                                    accept="application/json"))
+            for e in feed.get("data", []):
+                changed = auto_open_event(club, organiser, e, seen, first_run, ready) or changed
+            _auto_open_failing.discard(club)
+        except Exception as ex:
+            ok = False
+            if club not in _auto_open_failing:  # once, or a sleeping laptop fills the log
+                log(f"auto-open: couldn't check {club}: {ex}")
+            _auto_open_failing.add(club)
+    if ready:
+        auto_open_pages(ready)
+    return changed, ok
+
+
+def auto_open_loop():
+    first_run = not AUTO_OPEN_FILE.exists()  # first ever run: only note what's already out
+    seen = {} if first_run else json.loads(AUTO_OPEN_FILE.read_text(encoding="utf-8"))
+    while True:
+        changed, ok = auto_open_check(seen, first_run)
+        # Forget events a day after they start
+        for key in [k for k, v in seen.items() if v["open_time"] < time.time() - 86400]:
+            del seen[key]
+            changed = True
+        if changed or (first_run and ok):
+            AUTO_OPEN_FILE.write_text(json.dumps(seen), encoding="utf-8")
+        first_run = first_run and not ok
+        time.sleep(AUTO_OPEN_EVERY_SECS)
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
     if cmd == "report":
@@ -630,6 +737,7 @@ def main():
             return
         log(f"Club Watcher running - checking every {CHECK_EVERY_MINS} mins. "
             "Close this window to stop.")
+        threading.Thread(target=auto_open_loop, daemon=True).start()
         state = load_state()
         pacer = Pacer()
         while True:

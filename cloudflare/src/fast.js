@@ -10,12 +10,12 @@ import {
 
 const FEED = `https://api.fixr.co/api/v2/app/organiser/${TIMEPIECE_ORGANISER}/event`;
 const CHECK_EVERY_SECS = 15;
+const WAITING_CHECK_EVERY_SECS = 10;
 const STATE_KEY = "fast_state";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function checkOnce(env, log, st) {
-  const feed = JSON.parse(await fetchText(FEED, "application/json"));
+async function checkOnce(env, log, st, feed) {
   let changed = false;
   for (const e of feed.data || []) {
     const key = `fixr:${e.id}`;
@@ -58,10 +58,16 @@ async function run(env) {
   const st = JSON.parse((await env.STATE.get(STATE_KEY)) || "null") || { known: {}, ready: false };
   let changed = !st.ready;
   const start = Date.now();
-  for (let i = 0; i < 60 / CHECK_EVERY_SECS; i++) {
-    if (i) await sleep(Math.max(0, start + i * CHECK_EVERY_SECS * 1000 - Date.now()));
+  // While a house night is waiting to go on sale, check its tickets every 10s
+  // and read the feed just once a minute, to stay inside the free CPU limit
+  const waiting = Object.values(st.known).some((k) => k.waiting);
+  const every = waiting ? WAITING_CHECK_EVERY_SECS : CHECK_EVERY_SECS;
+  let feed;
+  for (let i = 0; i < 60 / every; i++) {
+    if (i) await sleep(Math.max(0, start + i * every * 1000 - Date.now()));
     try {
-      changed = (await checkOnce(env, log, st)) || changed;
+      if (!feed || !waiting) feed = JSON.parse(await fetchText(FEED, "application/json"));
+      changed = (await checkOnce(env, log, st, feed)) || changed;
     } catch (ex) {
       log(`couldn't check TP feed: ${ex.message}`);
     }
