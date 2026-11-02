@@ -47,20 +47,36 @@ BOOST_WINDOWS = []
 # An event counts if it's that club on that day OR its name has one of the
 # words. Alerts for these are starred, urgent, and lead with the label; other
 # nights come through as normal notifications.
+TIMEPIECE_ORGANISER = 5486166  # fixr.co/organiser/timepiece
 MAIN_NIGHTS = [
-    ("Fever", "Mon", ["LOGIC"], "LOGIC"),
+    ("Fever", "Mon", ["LOGIC"], "LOGIC", None),
     # Name only: societies also hire Cavern on Tuesdays (e.g. a surf club social)
-    ("Cavern", None, ["CAVERN TUESDAY"], "Cavern Tuesday"),
-    ("Timepiece", "Wed", ["LEGENDS", "AU WEDNESDAY"], "TP Wednesday"),
-    ("Timepiece", "Fri", ["SKETCH"], "SKETCH"),
-    ("Timepiece", "Sat", ["SATURDAY"], "TP Saturday"),
+    ("Cavern", None, ["CAVERN TUESDAY"], "Cavern Tuesday", None),
+    # TP nights must be run by Timepiece itself: societies hire the club and call
+    # their socials things like "Timepiece Wednesday", but those aren't public
+    ("Timepiece", "Wed", ["LEGENDS", "AU WEDNESDAY"], "TP Wednesday", TIMEPIECE_ORGANISER),
+    ("Timepiece", "Fri", ["SKETCH"], "SKETCH", TIMEPIECE_ORGANISER),
+    ("Timepiece", "Sat", ["SATURDAY"], "TP Saturday", TIMEPIECE_ORGANISER),
 ]
+
+
+def is_society(club, ev):
+    """Societies hire the clubs for members-only socials, which nobody here wants
+    alerts for. At TP only Timepiece's own events count; elsewhere it goes by the
+    organiser's name. Must match isSociety() in cloudflare/src/worker.js."""
+    if not ev.get("organiser"):
+        return False  # not from Fixr, so no organiser to go on
+    if club == "Timepiece":
+        return ev["organiser"] != TIMEPIECE_ORGANISER
+    return bool(re.search(r"\bclub\b|societ|soc\b|\b[ar]fc\b", ev.get("organiser_name") or "", re.I))
 
 
 def main_night(club, ev):
     """The label of the house night this event is, or None."""
     name = ev["name"].upper()
-    for n_club, day, words, label in MAIN_NIGHTS:
+    for n_club, day, words, label, organiser in MAIN_NIGHTS:
+        if organiser and ev.get("organiser") != organiser:
+            continue
         if n_club == club and ((day and ev.get("day") == day) or any(w in name for w in words)):
             return label
     return None
@@ -189,7 +205,8 @@ def fixr_event_details(event_id):
         name = t["name"] + (" (code needed)" if t.get("promo_code_required") else "")
         tickets[str(t["id"])] = {"name": name, "status": status}
     organiser = (d.get("sales_account") or {}).get("id")
-    details = {"tickets": tickets, "drop": drop_note(d.get("description")),
+    details = {"tickets": tickets, "drop": drop_note(d.get("description")), "organiser": organiser,
+               "organiser_name": (d.get("sales_account") or {}).get("name"),
                "code": INSTAGRAM.get(organiser) if needs_code else None}
     _fixr_seen[event_id] = details
     return details
@@ -296,9 +313,18 @@ SCRAPERS = {
 
 # ----------------------------------------------------------- notifications --
 
-def already_sent(title, message):
-    """The laptop and GitHub both watch, so check whether the other one has
-    already sent this exact alert in the last 12 hours."""
+def _event_part(message):
+    """'SKETCH 30.10 (Fri 30 Oct 17:30)' - the event an alert is about."""
+    m = re.match(r"(.*?\(\w{3} \d{2} \w{3} \d{2}:\d{2}\))", message)
+    return m.group(1) if m else message
+
+
+def already_sent(title, message, same_event=True):
+    """Several copies watch, so check whether one has already sent this alert in
+    the last 12 hours. same_event: an alert of the same type about the same
+    event counts, even if the details differ (e.g. ticket counts) - the backups
+    use this. The Cloudflare relay matches exact wording only, so a real
+    follow-up (another release going live) still gets through."""
     try:
         history = fetch(f"https://ntfy.sh/{NTFY_TOPIC}/json?poll=1&since=12h",
                         accept="application/json")
@@ -306,20 +332,24 @@ def already_sent(title, message):
         return False
     for line in history.splitlines():
         m = json.loads(line)
-        if m.get("title") == title and m.get("message") == message:
+        if m.get("title") != title:
+            continue
+        if m.get("message") == message or (
+                same_event and _event_part(m.get("message", "")) == _event_part(message)):
             return True
     return False
 
 
-def notify(title, message, url=None, main_night=False, code=None):
-    """code: Instagram handle whose story has the ticket code, for a "Get code" button."""
+def notify(title, message, url=None, main_night=False, code=None, same_event=True):
+    """code: Instagram handle whose story has the ticket code, for a "Get code" button.
+    same_event: see already_sent()."""
     title = title.encode("ascii", "ignore").decode()  # ntfy titles must be plain text
     log(f"ALERT  {'[MAIN NIGHT] ' if main_night else ''}{title} - {message}")
     if sys.platform == "win32":
         _toast(("⭐ " if main_night else "") + title, message,
                f"https://www.instagram.com/{code}/" if code else url)
     if NTFY_TOPIC:
-        if already_sent(title, message):
+        if already_sent(title, message, same_event):
             log("  (phone alert already sent by the other watcher)")
             return
         try:
@@ -392,6 +422,8 @@ def record_drop(club, event, ticket_name, change, on_sale_at=""):
 
 def compare(club, old, new, first_run):
     for key, ev in new.items():
+        if is_society(club, ev):
+            continue
         prev = old.get(key)
         label = main_night(club, ev)
         main = label is not None

@@ -1,0 +1,17 @@
+name = "club-watcher-fast"
+main = "src/fast.js"
+compatibility_date = "2026-09-01"
+
+# No public URL - it only runs on the timer below
+workers_dev = false
+
+[triggers]
+crons = ["* * * * *"]  # every minute; each run checks 4 times, 15s apart
+
+# Same storage as the main watcher, so they share "sent" notes
+[[kv_namespaces]]
+binding = "STATE"
+id = "65d5f3665e7f44c394dfd5e704922230"
+
+[observability]
+enabled = true

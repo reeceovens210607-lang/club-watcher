@@ -20,13 +20,16 @@ const SOURCES = [
 const DETAIL_EVERY = 5;
 
 // Keep in sync with MAIN_NIGHTS in club_watcher.py
+export const TIMEPIECE_ORGANISER = 5486166; // fixr.co/organiser/timepiece
 const MAIN_NIGHTS = [
-  ["Fever", "Mon", ["LOGIC"], "LOGIC"],
+  ["Fever", "Mon", ["LOGIC"], "LOGIC", null],
   // Name only: societies also hire Cavern on Tuesdays (e.g. a surf club social)
-  ["Cavern", null, ["CAVERN TUESDAY"], "Cavern Tuesday"],
-  ["Timepiece", "Wed", ["LEGENDS", "AU WEDNESDAY"], "TP Wednesday"],
-  ["Timepiece", "Fri", ["SKETCH"], "SKETCH"],
-  ["Timepiece", "Sat", ["SATURDAY"], "TP Saturday"],
+  ["Cavern", null, ["CAVERN TUESDAY"], "Cavern Tuesday", null],
+  // TP nights must be run by Timepiece itself: societies hire the club and call
+  // their socials things like "Timepiece Wednesday", but those aren't public
+  ["Timepiece", "Wed", ["LEGENDS", "AU WEDNESDAY"], "TP Wednesday", TIMEPIECE_ORGANISER],
+  ["Timepiece", "Fri", ["SKETCH"], "SKETCH", TIMEPIECE_ORGANISER],
+  ["Timepiece", "Sat", ["SATURDAY"], "TP Saturday", TIMEPIECE_ORGANISER],
 ];
 
 // Promoters who post the general-release ticket code on their Instagram story
@@ -42,7 +45,7 @@ const UA =
 
 // ------------------------------------------------------------------ helpers --
 
-async function fetchText(url, accept = "text/html") {
+export async function fetchText(url, accept = "text/html") {
   const r = await fetch(url, {
     headers: { "User-Agent": UA, Accept: accept, "Accept-Language": "en-GB" },
   });
@@ -63,7 +66,7 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
 
 // `day` is the night an event belongs to: one starting at 00:30 Wednesday is
 // Tuesday night. Must match night_of() in club_watcher.py.
-function ukParts(unixSecs) {
+export function ukParts(unixSecs) {
   return { when: ukDate(unixSecs).when, day: ukDate(unixSecs - 6 * 3600).day };
 }
 
@@ -77,9 +80,19 @@ function ukDate(unixSecs) {
   return { day, when: `${day} ${p.day} ${MONTHS[+p.month - 1]} ${p.hour}:${p.minute}` };
 }
 
-function mainNight(club, ev) {
+// Societies hire the clubs for members-only socials, which nobody here wants
+// alerts for. At TP only Timepiece's own events count; elsewhere it goes by the
+// organiser's name. Must match is_society() in club_watcher.py.
+function isSociety(ev) {
+  if (!ev.organiser) return false;
+  if (ev.club === "Timepiece") return ev.organiser !== TIMEPIECE_ORGANISER;
+  return /\bclub\b|societ|soc\b|\b[ar]fc\b/i.test(ev.organiserName || "");
+}
+
+export function mainNight(club, ev) {
   const name = ev.name.toUpperCase();
-  for (const [nClub, day, words, label] of MAIN_NIGHTS) {
+  for (const [nClub, day, words, label, organiser] of MAIN_NIGHTS) {
+    if (organiser && ev.organiser !== organiser) continue;
     if (nClub === club && ((day && ev.day === day) || words.some((w) => name.includes(w)))) return label;
   }
   return null;
@@ -97,7 +110,7 @@ function dropNote(description) {
     (m[2] ? " " + m[2].trim().toLowerCase() : "");
 }
 
-async function eventDetails(id) {
+export async function eventDetails(id) {
   const d = JSON.parse(
     await fetchText(`https://api.fixr.co/api/v2/app/event/${id}`, "application/json"));
   const tickets = {};
@@ -110,7 +123,8 @@ async function eventDetails(id) {
     tickets[String(t.id)] = { name, status };
   }
   return {
-    tickets, drop: dropNote(d.description),
+    tickets, drop: dropNote(d.description), organiser: d.sales_account?.id ?? null,
+    organiserName: d.sales_account?.name ?? null,
     code: needsCode ? INSTAGRAM[d.sales_account?.id] || null : null,
   };
 }
@@ -132,10 +146,15 @@ async function scrapeAll(log, minute, known) {
         };
         const prev = known[key];
         // Each event gets its turn in a different minute, spreading the load
-        const fresh = !prev || mainNight(ev.club, ev) ||
+        // (prev.organiser is unset on events saved before organisers were tracked)
+        const fresh = !prev || prev.organiser === undefined ||
+          mainNight(ev.club, { ...ev, organiser: prev.organiser }) ||
           (minute + e.id) % DETAIL_EVERY === 0 || prev.sig !== ev.sig;
         Object.assign(ev, fresh ? await eventDetails(e.id)
-          : { tickets: prev.tickets, drop: prev.drop ?? null, code: prev.code ?? null });
+          : {
+            tickets: prev.tickets, drop: prev.drop ?? null, code: prev.code ?? null,
+            organiser: prev.organiser, organiserName: prev.organiserName ?? null,
+          });
         events[key] = ev;
       }
     } catch (ex) {
@@ -154,7 +173,7 @@ async function scrapeAll(log, minute, known) {
 const ALERT_WORKFLOW =
   "https://api.github.com/repos/reeceovens210607-lang/club-watcher/actions/workflows/alert.yml/dispatches";
 
-async function notify(env, log, title, message, url, main, code) {
+export async function notify(env, log, title, message, url, main, code) {
   title = title.replace(/[^\x00-\x7F]/g, "");
   log(`ALERT ${main ? "[MAIN NIGHT] " : ""}${title} - ${message}`);
   if (!env.GH_TOKEN) return;
@@ -174,38 +193,70 @@ async function notify(env, log, title, message, url, main, code) {
 
 // ------------------------------------------------------------- change check --
 
+// The fast TP checker (fast.js) and this one both leave "sent" notes, so
+// whichever spots something first alerts and the other stays quiet.
+const SENT_TTL = 3 * 86400;
+export const wasSent = async (env, k) => (await env.STATE.get(`sent:${k}`)) !== null;
+export async function markSent(env, keys) {
+  for (const k of keys) await env.STATE.put(`sent:${k}`, "1", { expirationTtl: SENT_TTL });
+}
+
+export function who(ev) {
+  const label = mainNight(ev.club, ev);
+  return { label, main: label !== null, name: label ? `${label} (${ev.club} ${ev.day})` : ev.club };
+}
+
+export function codeNote(ev) {
+  return ev.code ? ` - code on @${ev.code} Instagram story` : "";
+}
+
+// Alerts a brand-new event (unless already alerted) and notes its on-sale tickets as sent
+export async function alertNewEvent(env, log, key, ev) {
+  if (await wasSent(env, `${key}:new`)) return;
+  const w = who(ev);
+  const onSale = Object.entries(ev.tickets).filter(([, t]) => t.status === "available");
+  await notify(env, log, `${w.name}: new event!`,
+    `${ev.name} (${ev.when})` + (onSale.length
+      ? ` - ${onSale.length} ticket type(s) on sale NOW`
+      : ev.drop ? ` - not on sale yet (${ev.drop})`
+      : " - not on sale yet, you'll get another alert when it is") + codeNote(ev),
+    ev.url, w.main, ev.code);
+  await markSent(env, [`${key}:new`, ...onSale.map(([tid]) => `${key}:t:${tid}`)]);
+}
+
+// Alerts tickets going on sale, skipping any already alerted
+export async function alertLive(env, log, key, ev, tids) {
+  const fresh = [];
+  for (const tid of tids) if (!(await wasSent(env, `${key}:t:${tid}`))) fresh.push(tid);
+  if (!fresh.length) return;
+  const w = who(ev);
+  await notify(env, log, `${w.name}: tickets live!`,
+    `${ev.name} (${ev.when}) - ${fresh.map((t) => ev.tickets[t].name).join("; ")}${codeNote(ev)}`,
+    ev.url, w.main, ev.code);
+  await markSent(env, fresh.map((t) => `${key}:t:${t}`));
+}
+
 async function compare(env, log, old, now, quiet) {
   for (const [key, ev] of Object.entries(now)) {
+    if (isSociety(ev)) continue;
     const prev = old[key];
-    const label = mainNight(ev.club, ev);
-    const main = label !== null;
-    const who = label ? `${label} (${ev.club} ${ev.day})` : ev.club;
-    const codeNote = ev.code ? ` - code on @${ev.code} Instagram story` : "";
-    const tickets = Object.values(ev.tickets);
-
     if (!prev) {
-      if (quiet) continue;
-      const onSale = tickets.filter((t) => t.status === "available");
-      await notify(env, log, `${who}: new event!`,
-        `${ev.name} (${ev.when})` + (onSale.length
-          ? ` - ${onSale.length} ticket type(s) on sale NOW`
-          : ev.drop ? ` - not on sale yet (${ev.drop})`
-          : " - not on sale yet, you'll get another alert when it is") + codeNote,
-        ev.url, main, ev.code);
+      if (!quiet) await alertNewEvent(env, log, key, ev);
       continue;
     }
-
+    if (quiet) continue;
     const live = [], back = [];
     for (const [tid, t] of Object.entries(ev.tickets)) {
       const before = prev.tickets[tid]?.status;
-      if (t.status === before || t.status !== "available" || quiet) continue;
-      (before === "sold_out" ? back : live).push(t.name);
+      if (t.status === before || t.status !== "available") continue;
+      (before === "sold_out" ? back : live).push(tid);
     }
-    for (const [names, what] of [[live, "live"], [back, "back"]]) {
-      if (names.length) {
-        await notify(env, log, `${who}: tickets ${what}!`,
-          `${ev.name} (${ev.when}) - ${names.join("; ")}${codeNote}`, ev.url, main, ev.code);
-      }
+    if (live.length) await alertLive(env, log, key, ev, live);
+    if (back.length) {
+      const w = who(ev);
+      await notify(env, log, `${w.name}: tickets back!`,
+        `${ev.name} (${ev.when}) - ${back.map((t) => ev.tickets[t].name).join("; ")}${codeNote(ev)}`,
+        ev.url, w.main, ev.code);
     }
   }
 }

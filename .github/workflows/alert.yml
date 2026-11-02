@@ -42,5 +42,6 @@ jobs:
           python3 -c "
           import os, club_watcher as c
           c.notify(os.environ['TITLE'], os.environ['MESSAGE'], os.environ['URL'] or None,
-                   os.environ['MAIN_NIGHT'] == 'true', os.environ['CODE'] or None)
+                   os.environ['MAIN_NIGHT'] == 'true', os.environ['CODE'] or None,
+                   same_event=False)
           "
